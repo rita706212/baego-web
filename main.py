@@ -1038,13 +1038,17 @@ def data_stats():
     }
 
 
+_WEATHER_CACHE: dict = {}
+
+
 @app.get("/weather")
 async def get_weather(
     location: str = "台北",
     date: Optional[str] = None,
     hour: int = Query(default=12, ge=0, le=23),
 ):
-    """查詢全臺任意地點指定日期與小時的天氣預報（Open-Meteo）。"""
+    """查詢全臺任意地點指定日期與小時的天氣預報（Open-Meteo + MET Norway 備援）。"""
+    import time
     from datetime import date as date_type
 
     today = datetime.now(TAIPEI_TZ).date()
@@ -1065,6 +1069,13 @@ async def get_weather(
         }
 
     lat, lon = get_taiwan_coords(location)
+    cache_key = (round(lat, 2), round(lon, 2), selected.isoformat(), hour)
+    now_ts = time.time()
+    cached = _WEATHER_CACHE.get(cache_key)
+    if cached and (now_ts - cached[0]) < 1800:
+        return {**cached[1], "location": location}
+
+    # 1) 優先嘗試 Open-Meteo
     try:
         async with httpx.AsyncClient(timeout=12.0) as client:
             response = await client.get(
@@ -1072,7 +1083,8 @@ async def get_weather(
                 params={
                     "latitude": lat, "longitude": lon,
                     "hourly": "temperature_2m,weather_code,precipitation_probability",
-                    "timezone": "Asia/Taipei", "forecast_days": days_ahead + 1,
+                    "timezone": "Asia/Taipei",
+                    "forecast_days": min(16, max(2, days_ahead + 1)),
                 },
             )
             response.raise_for_status()
@@ -1085,21 +1097,84 @@ async def get_weather(
         idx = timestamps.index(target)
         temp = hourly["temperature_2m"][idx]
         code = hourly["weather_code"][idx]
-        prob = hourly["precipitation_probability"][idx]
-        if temp is None or code is None or prob is None:
+        probs = hourly.get("precipitation_probability") or []
+        prob = probs[idx] if idx < len(probs) else None
+        if temp is None or code is None:
             raise ValueError("預報欄位缺值")
         rainy_codes = {51, 53, 55, 56, 57, 61, 63, 65, 66, 67,
                        80, 81, 82, 95, 96, 99}
+        if prob is None:
+            prob = 70 if int(code) in rainy_codes else 15
         condition = "rainy" if int(code) in rainy_codes or float(prob) >= 50 else (
             "sunny" if int(code) in (0, 1) else "cloudy"
         )
-        return {
+        result = {
             "location": location, "date": selected.isoformat(), "hour": hour,
             "temperature": round(float(temp)), "rain_prob": round(float(prob)),
             "condition": condition, "available": True, "source": "Open-Meteo",
             "forecast": True,
         }
-    except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError):
+        _WEATHER_CACHE[cache_key] = (now_ts, result)
+        return result
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError) as exc:
+        print(f"[WEATHER] Open-Meteo 失敗，切換備援：{type(exc).__name__}: {exc}")
+
+    # 2) 免金鑰備援：挪威氣象局 MET Norway（不擋雲端共享 IP）
+    try:
+        target_dt = datetime(selected.year, selected.month, selected.day, hour, 0, tzinfo=TAIPEI_TZ)
+        async with httpx.AsyncClient(
+            timeout=12.0,
+            headers={"User-Agent": "BaeGoApp/1.0 (https://baego-web.onrender.com)"},
+        ) as client:
+            response = await client.get(
+                "https://api.met.no/weatherapi/locationforecast/2.0/compact",
+                params={"lat": round(lat, 4), "lon": round(lon, 4)},
+            )
+            response.raise_for_status()
+            series = (response.json().get("properties") or {}).get("timeseries") or []
+
+        best_item, best_diff = None, None
+        for item in series:
+            ts_str = item.get("time")
+            if not ts_str:
+                continue
+            ts_dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00")).astimezone(TAIPEI_TZ)
+            diff = abs((ts_dt - target_dt).total_seconds())
+            if best_diff is None or diff < best_diff:
+                best_diff = diff
+                best_item = item
+
+        if not best_item or best_diff is None or best_diff > 6 * 3600:
+            raise ValueError("MET Norway 缺少指定時段預報")
+
+        data = best_item.get("data") or {}
+        temp = (data.get("instant") or {}).get("details", {}).get("air_temperature")
+        if temp is None:
+            raise ValueError("MET Norway 缺少氣溫")
+        nxt = data.get("next_1_hours") or data.get("next_6_hours") or data.get("next_12_hours") or {}
+        symbol = (nxt.get("summary") or {}).get("symbol_code") or ""
+        precip = float((nxt.get("details") or {}).get("precipitation_amount") or 0.0)
+
+        if any(k in symbol for k in ("rain", "sleet", "snow", "shower", "thunder")) or precip >= 0.5:
+            condition = "rainy"
+            rain_prob = min(95, max(60, int(round(55 + precip * 15))))
+        elif symbol.startswith(("clearsky", "fair")):
+            condition = "sunny"
+            rain_prob = 10
+        else:
+            condition = "cloudy"
+            rain_prob = 30 if precip > 0 else 20
+
+        result = {
+            "location": location, "date": selected.isoformat(), "hour": hour,
+            "temperature": round(float(temp)), "rain_prob": rain_prob,
+            "condition": condition, "available": True, "source": "MET Norway",
+            "forecast": True,
+        }
+        _WEATHER_CACHE[cache_key] = (now_ts, result)
+        return result
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError) as exc:
+        print(f"[WEATHER] MET Norway 備援也失敗：{type(exc).__name__}: {exc}")
         return {
             "location": location, "date": selected.isoformat(), "hour": hour,
             "temperature": None, "rain_prob": None, "condition": "unknown",
